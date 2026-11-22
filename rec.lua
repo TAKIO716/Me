@@ -1,43 +1,36 @@
---[[
-    Auto-Reconnect untuk Roblox
-    Deteksi disconnect via NetworkClient.ChildRemoved,
-    rejoin ke server yang sama, fallback ke server baru
-    jika server lama sudah mati.
---]]
+-- ============================================
+-- Auto-Reconnect v2 — Multi-Layer Detection
+-- Handle disconnect + kick ke home screen
+-- ============================================
 
--- ============================================
--- 1. DETEKSI FUNGSI queue_on_teleport
--- ============================================
--- Nama fungsi berbeda antar executor. Deteksi otomatis.
+local Players = game:GetService("Players")
+local TeleportService = game:GetService("TeleportService")
+local GuiService = game:GetService("GuiService")
+local player = Players.LocalPlayer
+
+-- Fungsi queue_on_teleport (deteksi otomatis)
 local queue_func = queue_on_teleport
     or queueteleport
     or (syn and syn.queue_on_teleport)
     or (fluxus and fluxus.queue_on_teleport)
     or (codex and codex.queue_on_teleport)
 
-if not queue_func then
-    warn("[Auto-Reconnect] Executor tidak mendukung queue_on_teleport. Script tetap jalan, tapi harus di-inject ulang setelah teleport.")
-end
-
 -- ============================================
--- 2. FUNGSI REJOIN DENGAN FALLBACK
+-- 1. FUNGSI REJOIN DENGAN FALLBACK
 -- ============================================
-local TeleportService = game:GetService("TeleportService")
-local Players = game:GetService("Players")
-local player = Players.LocalPlayer
+local isRejoining = false
 
 local function rejoin()
-    -- Coba kembali ke server yang persis sama
-    local success = pcall(function()
-        TeleportService:TeleportToPlaceInstance(
-            game.PlaceId,
-            game.JobId,
-            player
-        )
+    if isRejoining then return end
+    isRejoining = true
+
+    -- Coba kembali ke server yang sama
+    local ok = pcall(function()
+        TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, player)
     end)
 
-    -- Jika gagal (server lama sudah mati), masuk ke server baru
-    if not success then
+    if not ok then
+        -- Server lama sudah mati → masuk server baru di place yang sama
         pcall(function()
             TeleportService:Teleport(game.PlaceId, player)
         end)
@@ -45,39 +38,51 @@ local function rejoin()
 end
 
 -- ============================================
--- 3. DETEKSI DISCONNECT — LAPISAN UTAMA
+-- 2. DETEKSI LAPISAN 1: PROMPT GUI (HOME SCREEN)
 -- ============================================
--- NetworkClient.ChildRemoved fires saat koneksi ke server terputus.
-game:GetService("NetworkClient").ChildRemoved:Connect(function()
-    rejoin()
-end)
-
--- ============================================
--- 4. DETEKSI DISCONNECT — LAPISAN KEDUA (GUI)
--- ============================================
--- Beberapa disconnect menampilkan prompt error sebelum ChildRemoved fires.
--- Loop ini membaca teks prompt dan memicu rejoin jika mendeteksi
--- kata "disconnect" atau "kicked".
+-- Ini yang menangkap kasus lo terlempar ke beranda.
+-- Prompt disconnect tetap muncul di CoreGui meskipun lo udah
+-- nggak di dalam game session.
 task.spawn(function()
     while true do
         task.wait(1)
         pcall(function()
-            local coreGui = game:GetService("CoreGui")
-            local prompt = coreGui:FindFirstChild("RobloxPromptGui")
-            if prompt then
-                local overlay = prompt:FindFirstChild("promptOverlay")
-                if overlay then
-                    local errorPrompt = overlay:FindFirstChild("ErrorPrompt")
-                    if errorPrompt and errorPrompt.Visible then
-                        local titleFrame = errorPrompt:FindFirstChild("TitleFrame")
-                        if titleFrame then
-                            local errorTitle = titleFrame:FindFirstChild("ErrorTitle")
-                            if errorTitle then
-                                local text = string.lower(errorTitle.Text)
-                                if text:find("disconnect") or text:find("kicked") then
-                                    rejoin()
-                                end
-                            end
+            local promptGui = game:GetService("CoreGui"):FindFirstChild("RobloxPromptGui")
+            if not promptGui then return end
+
+            local overlay = promptGui:FindFirstChild("promptOverlay")
+            if not overlay then return end
+
+            -- Pantau ErrorTitle yang muncul belakangan
+            overlay.DescendantAdded:Connect(function(desc)
+                if desc.Name == "ErrorTitle" then
+                    desc:GetPropertyChangedSignal("Text"):Connect(function()
+                        local text = string.lower(desc.Text)
+                        if text:find("disconnect")
+                            or text:find("connection")
+                            or text:find("lost")
+                            or text:find("kicked")
+                        then
+                            rejoin()
+                        end
+                    end)
+                end
+            end)
+
+            -- Cek juga jika ErrorTitle sudah ada dari awal
+            local errorPrompt = overlay:FindFirstChild("ErrorPrompt")
+            if errorPrompt then
+                local titleFrame = errorPrompt:FindFirstChild("TitleFrame")
+                if titleFrame then
+                    local errorTitle = titleFrame:FindFirstChild("ErrorTitle")
+                    if errorTitle and errorTitle.Visible then
+                        local text = string.lower(errorTitle.Text)
+                        if text:find("disconnect")
+                            or text:find("connection")
+                            or text:find("lost")
+                            or text:find("kicked")
+                        then
+                            rejoin()
                         end
                     end
                 end
@@ -87,39 +92,48 @@ task.spawn(function()
 end)
 
 -- ============================================
--- 5. ANTREKAN SCRIPT UNTUK DIJALANKAN ULANG
+-- 3. DETEKSI LAPISAN 2: GuiService.ErrorMessageChanged
 -- ============================================
--- Setelah teleport, executor kehilangan konteks. queue_on_teleport
--- memastikan script ini dijalankan lagi di instance baru.
+-- Ini fires saat Roblox menampilkan pesan error sistem,
+-- termasuk beberapa kasus yang nggak lewat RobloxPromptGui.
+GuiService.ErrorMessageChanged:Connect(function()
+    rejoin()
+end)
+
+-- ============================================
+-- 4. DETEKSI LAPISAN 3: NetworkClient.ChildRemoved
+-- ============================================
+-- Tetap dipertahankan untuk disconnect murni di level jaringan.
+game:GetService("NetworkClient").ChildRemoved:Connect(function()
+    rejoin()
+end)
+
+-- ============================================
+-- 5. PERSISTENSI: QUEUE SCRIPT SETELAH TELEPORT
+-- ============================================
 if queue_func then
     local selfSource = debug.getinfo(1, "S").source
     if selfSource:sub(1, 1) == "@" then
         selfSource = selfSource:sub(2)
     end
-    -- Jika script dijalankan dari file, baca ulang isinya.
-    -- Jika tidak, antrekan perintah untuk memuat ulang script dari URL.
+
     local ok = pcall(function()
         local f = io.open(selfSource, "r")
         if f then
             local content = f:read("*a")
             f:close()
             queue_func(content)
+            print("[Auto-Reconnect] Script diantrekan untuk instance berikutnya.")
         else
-            -- Fallback: antrekan loadstring dari sumber yang sama
-            -- (ganti URL di bawah jika script di-host di suatu tempat)
-            queue_func([[
-                -- Script auto-reconnect akan dijalankan ulang
-                -- oleh executor setelah teleport selesai.
-            ]])
+            warn("[Auto-Reconnect] File script tidak ditemukan. Inject manual setelah rejoin.")
         end
     end)
-    if ok then
-        print("[Auto-Reconnect] Script berhasil diantrekan untuk instance berikutnya.")
-    else
-        warn("[Auto-Reconnect] Gagal mengantrekan script. Inject manual diperlukan setelah rejoin.")
+
+    if not ok then
+        warn("[Auto-Reconnect] Gagal mengantrekan script.")
     end
 else
     warn("[Auto-Reconnect] queue_on_teleport tidak tersedia. Inject manual setelah rejoin.")
 end
 
-print("[Auto-Reconnect] Aktif. Menunggu disconnect...")
+print("[Auto-Reconnect v2] Aktif. Memantau prompt GUI, GuiService, dan NetworkClient.")
