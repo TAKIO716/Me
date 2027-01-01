@@ -1,0 +1,6 @@
+# wait dalam tick (20 tick = 1 detik)
+wait 60
+send /login kontol123
+wait 100
+send /move oneblock
+script fastdig.cs
